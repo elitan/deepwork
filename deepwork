@@ -16,6 +16,144 @@ WEBSITES=(
     "svt.se"
 )
 
+# Check if a site is currently blocked in hosts file
+is_site_blocked() {
+    grep -q "0.0.0.0 $1" "$HOSTS_FILE"
+}
+
+# Interactive site selector (arrow keys + space)
+select_sites() {
+    local sites=("${WEBSITES[@]}")
+    local selected=()
+    local cursor=0
+    local is_active=false
+
+    if grep -q "$BLOCK_MARKER" "$HOSTS_FILE"; then
+        is_active=true
+        for i in "${!sites[@]}"; do
+            if is_site_blocked "${sites[$i]}"; then
+                selected[$i]=1
+            else
+                selected[$i]=0
+            fi
+        done
+    else
+        for i in "${!sites[@]}"; do
+            selected[$i]=1
+        done
+    fi
+
+    # Hide cursor
+    tput civis
+    trap 'tput cnorm' EXIT
+
+    while true; do
+        clear
+        echo "Select sites to block:"
+        echo "(j/k or ↑/↓ move, space toggle, a=all, n=none, enter=confirm, q=quit)"
+        echo ""
+        for i in "${!sites[@]}"; do
+            local mark="[x]"
+            [[ ${selected[$i]} -eq 0 ]] && mark="[ ]"
+            if [[ $i -eq $cursor ]]; then
+                echo "> $mark ${sites[$i]}"
+            else
+                echo "  $mark ${sites[$i]}"
+            fi
+        done
+
+        # Read single keypress
+        IFS= read -rsn1 key
+
+        # Check for escape sequence (arrow keys)
+        if [[ $key == $'\x1b' ]]; then
+            read -rsn2 k2
+            key="$k2"
+        fi
+
+        case "$key" in
+            '[A'|k|K) # Up
+                ((cursor > 0)) && ((cursor--))
+                ;;
+            '[B'|j|J) # Down
+                ((cursor < ${#sites[@]} - 1)) && ((cursor++))
+                ;;
+            ' ') # Space - toggle
+                selected[$cursor]=$((1 - ${selected[$cursor]}))
+                ;;
+            a|A)
+                for i in "${!sites[@]}"; do selected[$i]=1; done
+                ;;
+            n|N)
+                for i in "${!sites[@]}"; do selected[$i]=0; done
+                ;;
+            ''|$'\n') # Enter - confirm
+                break
+                ;;
+            q|Q)
+                tput cnorm
+                echo ""
+                echo "Cancelled."
+                return 1
+                ;;
+        esac
+    done
+
+    # Show cursor again
+    tput cnorm
+
+    SELECTED_SITES=()
+    for i in "${!sites[@]}"; do
+        [[ ${selected[$i]} -eq 1 ]] && SELECTED_SITES+=("${sites[$i]}")
+    done
+
+    if [[ ${#SELECTED_SITES[@]} -eq 0 ]]; then
+        if $is_active; then
+            unblock_websites
+        else
+            echo "No sites selected. Nothing to block."
+        fi
+        return 0
+    fi
+
+    if $is_active; then
+        update_blocked_sites
+    else
+        block_selected_sites
+    fi
+}
+
+# Block only selected sites (fresh start)
+block_selected_sites() {
+    local cutoff="${1:-$DEFAULT_CUTOFF}"
+
+    echo "$cutoff" > "$CUTOFF_FILE"
+    sudo cp "$HOSTS_FILE" "$BACKUP_FILE"
+
+    echo "$BLOCK_MARKER" | sudo tee -a "$HOSTS_FILE" > /dev/null
+    for site in "${SELECTED_SITES[@]}"; do
+        echo "0.0.0.0 $site" | sudo tee -a "$HOSTS_FILE" > /dev/null
+        echo "0.0.0.0 www.$site" | sudo tee -a "$HOSTS_FILE" > /dev/null
+    done
+
+    apply_changes
+    echo "Blocking ${#SELECTED_SITES[@]} sites. Deep work mode activated! (wifi cuts at $cutoff)"
+}
+
+# Update blocked sites mid-session
+update_blocked_sites() {
+    sudo sed -i '' "/$BLOCK_MARKER/,\$d" "$HOSTS_FILE"
+
+    echo "$BLOCK_MARKER" | sudo tee -a "$HOSTS_FILE" > /dev/null
+    for site in "${SELECTED_SITES[@]}"; do
+        echo "0.0.0.0 $site" | sudo tee -a "$HOSTS_FILE" > /dev/null
+        echo "0.0.0.0 www.$site" | sudo tee -a "$HOSTS_FILE" > /dev/null
+    done
+
+    apply_changes
+    echo "Updated: now blocking ${#SELECTED_SITES[@]} sites."
+}
+
 # Function to block websites
 block_websites() {
     local cutoff="${1:-$DEFAULT_CUTOFF}"
@@ -98,6 +236,9 @@ case "$1" in
     "status")
         show_status
         ;;
+    "select")
+        select_sites
+        ;;
     "")
         block_websites
         ;;
@@ -105,11 +246,12 @@ case "$1" in
         if [[ "$1" =~ ^[0-9]{1,2}:[0-9]{2}$ ]]; then
             block_websites "$1"
         else
-            echo "Usage: $0 [stop|status|HH:MM]"
-            echo "  Run without arguments to block websites (wifi cuts at $DEFAULT_CUTOFF)"
-            echo "  Run with HH:MM to set custom cutoff time (e.g. $0 21:00)"
-            echo "  Run with 'status' to show current status"
-            echo "  Run with 'stop' to unblock websites and end Deep work mode"
+            echo "Usage: $0 [stop|status|select|HH:MM]"
+            echo "  (no args)  Block all websites (wifi cuts at $DEFAULT_CUTOFF)"
+            echo "  HH:MM      Block all with custom cutoff time (e.g. $0 21:00)"
+            echo "  select     Interactive picker to choose which sites to block"
+            echo "  status     Show current status"
+            echo "  stop       Unblock all and end Deep work mode"
             exit 1
         fi
         ;;
