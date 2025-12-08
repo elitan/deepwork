@@ -3,6 +3,8 @@
 HOSTS_FILE="/etc/hosts"
 BACKUP_FILE="/etc/hosts.deepwork.bak"
 BLOCK_MARKER="# DEEPWORK BLOCK"
+CUTOFF_FILE="/tmp/deepwork_cutoff"
+DEFAULT_CUTOFF="20:30"
 
 # Updated list of websites to block
 WEBSITES=(
@@ -16,11 +18,16 @@ WEBSITES=(
 
 # Function to block websites
 block_websites() {
+    local cutoff="${1:-$DEFAULT_CUTOFF}"
+
     # Check if already in Deep work mode
     if grep -q "$BLOCK_MARKER" "$HOSTS_FILE"; then
         echo "Deep work mode is already active."
         return
     fi
+
+    # Store cutoff time
+    echo "$cutoff" > "$CUTOFF_FILE"
 
     # Backup the original hosts file
     sudo cp "$HOSTS_FILE" "$BACKUP_FILE"
@@ -34,7 +41,7 @@ block_websites() {
 
     apply_changes
 
-    echo "Websites blocked. Deep work mode activated!"
+    echo "Websites blocked. Deep work mode activated! (wifi cuts at $cutoff)"
 }
 
 # Function to unblock websites
@@ -44,6 +51,9 @@ unblock_websites() {
         echo "Deep work mode is not active."
         return
     fi
+
+    # Remove cutoff file
+    rm -f "$CUTOFF_FILE"
 
     # Restore the original hosts file
     if [ -f "$BACKUP_FILE" ]; then
@@ -68,19 +78,40 @@ apply_changes() {
     sudo ifconfig en0 down && sudo ifconfig en0 up
 }
 
+# Function to show status
+show_status() {
+    if grep -q "$BLOCK_MARKER" "$HOSTS_FILE"; then
+        local cutoff="$DEFAULT_CUTOFF"
+        [ -f "$CUTOFF_FILE" ] && cutoff=$(cat "$CUTOFF_FILE")
+        echo "Deep work: ACTIVE"
+        echo "Wifi cutoff: $cutoff"
+    else
+        echo "Deep work: OFF"
+    fi
+}
+
 # Main script logic
 case "$1" in
     "stop")
         unblock_websites
         ;;
+    "status")
+        show_status
+        ;;
     "")
         block_websites
         ;;
     *)
-        echo "Usage: $0 [stop]"
-        echo "  Run without arguments to block websites and start Deep work mode"
-        echo "  Run with 'stop' to unblock websites and end Deep work mode"
-        exit 1
+        if [[ "$1" =~ ^[0-9]{1,2}:[0-9]{2}$ ]]; then
+            block_websites "$1"
+        else
+            echo "Usage: $0 [stop|status|HH:MM]"
+            echo "  Run without arguments to block websites (wifi cuts at $DEFAULT_CUTOFF)"
+            echo "  Run with HH:MM to set custom cutoff time (e.g. $0 21:00)"
+            echo "  Run with 'status' to show current status"
+            echo "  Run with 'stop' to unblock websites and end Deep work mode"
+            exit 1
+        fi
         ;;
 esac
 

@@ -1,0 +1,51 @@
+#!/bin/bash
+
+HOSTS_FILE="/etc/hosts"
+BLOCK_MARKER="# DEEPWORK BLOCK"
+CUTOFF_FILE="/tmp/deepwork_cutoff"
+WAKE_TIME="06:30"
+
+get_wifi_interface() {
+    networksetup -listallhardwareports | awk '/Wi-Fi/{getline; print $2}'
+}
+
+wifi_on() {
+    local iface=$(get_wifi_interface)
+    [ -n "$iface" ] && networksetup -setairportpower "$iface" on
+}
+
+wifi_off() {
+    local iface=$(get_wifi_interface)
+    [ -n "$iface" ] && networksetup -setairportpower "$iface" off
+}
+
+is_deepwork_active() {
+    grep -q "$BLOCK_MARKER" "$HOSTS_FILE" 2>/dev/null
+}
+
+get_cutoff_time() {
+    if [ -f "$CUTOFF_FILE" ]; then
+        cat "$CUTOFF_FILE"
+    else
+        echo "20:30"
+    fi
+}
+
+time_to_minutes() {
+    local time="$1"
+    local hours=$(echo "$time" | cut -d: -f1 | sed 's/^0//')
+    local mins=$(echo "$time" | cut -d: -f2 | sed 's/^0//')
+    echo $((hours * 60 + mins))
+}
+
+now=$(date +%H:%M)
+now_mins=$(time_to_minutes "$now")
+wake_mins=$(time_to_minutes "$WAKE_TIME")
+cutoff=$(get_cutoff_time)
+cutoff_mins=$(time_to_minutes "$cutoff")
+
+if [ $now_mins -ge $wake_mins ] && [ $now_mins -lt $cutoff_mins ]; then
+    wifi_on
+elif [ $now_mins -ge $cutoff_mins ] && is_deepwork_active; then
+    wifi_off
+fi

@@ -1,44 +1,27 @@
-# Deep Work Mode
+# Deep Work
 
-A simple bash script to boost productivity by blocking distracting websites, inspired by Cal Newport's concept of "[Deep Work](https://www.amazon.se/Deep-Work-Focused-Success-Distracted/dp/1455586692)".
+Block distracting websites + auto wifi cutoff at night.
 
-## Features
-
-- Blocks specified websites to enable focused work sessions
-- Easy to activate and deactivate
-- Backs up original hosts file for easy restoration
-
-## Installation
-
-Use this one-liner to download, make executable, and install the script:
+## Install
 
 ```bash
-curl -sSL https://raw.githubusercontent.com/yourusername/deepwork-mode/main/deepwork.sh | sudo tee /usr/local/bin/deepwork > /dev/null && sudo chmod +x /usr/local/bin/deepwork
+curl -sSL https://raw.githubusercontent.com/elitan/deepwork/main/install.sh | bash
 ```
 
-This command downloads the script, saves it as `deepwork` in `/usr/local/bin/`, and makes it executable.
+Requires `~/bin` in PATH.
 
 ## Usage
 
-To start DeepWork mode:
-```
-deepwork
-```
-
-To stop DeepWork mode:
-```
-deepwork stop
-```
-
-## Customization
-
-Edit the `WEBSITES` array in the script to customize blocked sites:
 ```bash
-sudo vim /usr/local/bin/deepwork
+dw              # start (wifi cuts at 20:30)
+dw 21:00        # start with custom cutoff
+dw status       # show status
+dw stop         # stop
 ```
 
-## Note
+## How it works
 
-- Requires sudo privileges to modify the hosts file.
-- The installation script uses `sudo`, so you may be prompted for your password.
-- Always review scripts before running them with sudo privileges.
+- Blocks sites via `/etc/hosts`
+- Cuts wifi at cutoff time (default 20:30)
+- Restores wifi at 06:30
+- Checks every 5 min + on wake
