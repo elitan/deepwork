@@ -3,7 +3,10 @@
 HOSTS_FILE="/etc/hosts"
 BACKUP_FILE="/etc/hosts.deepwork.bak"
 BLOCK_MARKER="# DEEPWORK BLOCK"
-CUTOFF_FILE="/tmp/deepwork_cutoff"
+STATE_DIR="$HOME/.local/state/deepwork"
+CUTOFF_FILE="$STATE_DIR/cutoff"
+WIFI_CUT_FILE="$STATE_DIR/wifi_cut"
+LEGACY_CUTOFF_FILE="/tmp/deepwork_cutoff"
 DEFAULT_CUTOFF="20:30"
 
 # Updated list of websites to block
@@ -16,19 +19,155 @@ WEBSITES=(
     "svt.se"
 )
 
+get_wifi_interface() {
+    networksetup -listallhardwareports | awk '/^Hardware Port: Wi-Fi$/{if (getline > 0) print $2; exit}'
+}
+
+is_deepwork_active() {
+    grep -qxF "$BLOCK_MARKER" "$HOSTS_FILE" 2>/dev/null
+}
+
 # Check if a site is currently blocked in hosts file
 is_site_blocked() {
-    grep -q "0.0.0.0 $1" "$HOSTS_FILE"
+    grep -qxF "0.0.0.0 $1" "$HOSTS_FILE" 2>/dev/null
+}
+
+validate_and_normalize_time() {
+    local time="$1"
+    if [[ "$time" =~ ^([0-9]{1,2}):([0-9]{2})$ ]]; then
+        local hours=$((10#${BASH_REMATCH[1]}))
+        local mins=$((10#${BASH_REMATCH[2]}))
+        if (( hours >= 0 && hours <= 23 && mins >= 0 && mins <= 59 )); then
+            printf '%02d:%02d\n' "$hours" "$mins"
+            return 0
+        fi
+    fi
+    return 1
+}
+
+get_cutoff_time() {
+    local cutoff=""
+    if [ -f "$CUTOFF_FILE" ] && [ -r "$CUTOFF_FILE" ]; then
+        cutoff=$(tr -d '[:space:]' < "$CUTOFF_FILE")
+    elif [ -f "$LEGACY_CUTOFF_FILE" ] && [ -r "$LEGACY_CUTOFF_FILE" ]; then
+        cutoff=$(tr -d '[:space:]' < "$LEGACY_CUTOFF_FILE")
+    fi
+
+    local normalized
+    if normalized=$(validate_and_normalize_time "$cutoff"); then
+        echo "$normalized"
+    else
+        echo "$DEFAULT_CUTOFF"
+    fi
+}
+
+save_cutoff_time() {
+    mkdir -p "$STATE_DIR" || return 1
+    local tmp_cutoff
+    tmp_cutoff=$(mktemp "$STATE_DIR/cutoff.XXXXXX") || return 1
+    if printf '%s\n' "$1" > "$tmp_cutoff" && mv "$tmp_cutoff" "$CUTOFF_FILE"; then
+        rm -f "$LEGACY_CUTOFF_FILE"
+        return 0
+    fi
+    rm -f "$tmp_cutoff"
+    return 1
+}
+
+append_blocked_hosts() {
+    local target_file="$1"
+    shift
+    local sites=("$@")
+    {
+        # Ensure block marker starts on a new line if hosts file lacks a trailing newline
+        if [ -s "$target_file" ] && [ -n "$(tail -c 1 "$target_file")" ]; then
+            echo ""
+        fi
+        echo "$BLOCK_MARKER"
+        for site in "${sites[@]}"; do
+            echo "0.0.0.0 $site"
+            echo ":: $site"
+            if [[ "$site" != www.* ]]; then
+                echo "0.0.0.0 www.$site"
+                echo ":: www.$site"
+            fi
+        done
+    } | sudo tee -a "$target_file" > /dev/null
+}
+
+start_blocking() {
+    local cutoff="$1"
+    shift
+    local sites=("$@")
+
+    if is_deepwork_active; then
+        echo "Deep work mode is already active."
+        return 0
+    fi
+
+    if ! sudo cp -p "$HOSTS_FILE" "$BACKUP_FILE"; then
+        echo "Error: failed to back up $HOSTS_FILE." >&2
+        return 1
+    fi
+
+    if ! save_cutoff_time "$cutoff"; then
+        sudo rm -f "$BACKUP_FILE" 2>/dev/null || true
+        echo "Error: failed to save cutoff time." >&2
+        return 1
+    fi
+
+    local tmp_hosts
+    if ! tmp_hosts=$(sudo mktemp "${HOSTS_FILE}.deepwork.tmp.XXXXXX"); then
+        sudo rm -f "$BACKUP_FILE" 2>/dev/null || true
+        rm -f "$CUTOFF_FILE"
+        echo "Error: failed to create temporary hosts file." >&2
+        return 1
+    fi
+
+    if ! sudo cp -p "$HOSTS_FILE" "$tmp_hosts" || ! append_blocked_hosts "$tmp_hosts" "${sites[@]}" || ! sudo mv "$tmp_hosts" "$HOSTS_FILE"; then
+        sudo rm -f "$tmp_hosts" "$BACKUP_FILE" 2>/dev/null || true
+        rm -f "$CUTOFF_FILE"
+        echo "Error: failed to update $HOSTS_FILE." >&2
+        return 1
+    fi
+
+    apply_changes
+    echo "Blocking ${#sites[@]} sites. Deep work mode activated! (wifi cuts at $cutoff)"
+}
+
+# Update blocked sites mid-session
+update_blocked_sites() {
+    local sites=("$@")
+    local tmp_hosts
+
+    if ! tmp_hosts=$(sudo mktemp "${HOSTS_FILE}.deepwork.tmp.XXXXXX"); then
+        echo "Error: failed to create temporary hosts file." >&2
+        return 1
+    fi
+
+    if ! sudo cp -p "$HOSTS_FILE" "$tmp_hosts" || ! sudo sed -i '' "/^${BLOCK_MARKER}\$/,\$d" "$tmp_hosts" || ! append_blocked_hosts "$tmp_hosts" "${sites[@]}" || ! sudo mv "$tmp_hosts" "$HOSTS_FILE"; then
+        sudo rm -f "$tmp_hosts" 2>/dev/null || true
+        echo "Error: failed to update $HOSTS_FILE." >&2
+        return 1
+    fi
+
+    apply_changes
+    echo "Updated: now blocking ${#sites[@]} sites."
 }
 
 # Interactive site selector (arrow keys + space)
 select_sites() {
+    local custom_cutoff="$1"
     local sites=("${WEBSITES[@]}")
     local selected=()
     local cursor=0
     local is_active=false
 
-    if grep -q "$BLOCK_MARKER" "$HOSTS_FILE"; then
+    if [ ! -t 0 ]; then
+        echo "Error: interactive selector requires a terminal." >&2
+        return 1
+    fi
+
+    if is_deepwork_active; then
         is_active=true
         for i in "${!sites[@]}"; do
             if is_site_blocked "${sites[$i]}"; then
@@ -43,14 +182,20 @@ select_sites() {
         done
     fi
 
+    restore_cursor() {
+        tput cnorm 2>/dev/null || true
+    }
+
     # Hide cursor
-    tput civis
-    trap 'tput cnorm' EXIT
+    tput civis 2>/dev/null || true
+    trap 'restore_cursor; exit 130' INT
+    trap 'restore_cursor; exit 143' TERM
+    trap 'restore_cursor' EXIT
 
     while true; do
-        clear
+        clear 2>/dev/null || true
         echo "Select sites to block:"
-        echo "(j/k or ↑/↓ move, space toggle, a=all, n=none, enter=confirm, q=quit)"
+        echo "(j/k or ↑/↓ move, space toggle, a=all, n=none, enter=confirm, q/esc=quit)"
         echo ""
         for i in "${!sites[@]}"; do
             local mark="[x]"
@@ -63,20 +208,39 @@ select_sites() {
         done
 
         # Read single keypress
-        IFS= read -rsn1 key
+        local key=""
+        if ! IFS= read -rsn1 key; then
+            restore_cursor
+            trap - EXIT INT TERM
+            echo ""
+            echo "Cancelled."
+            return 1
+        fi
 
-        # Check for escape sequence (arrow keys)
-        if [[ $key == $'\x1b' ]]; then
-            read -rsn2 k2
+        # Check for escape sequence (arrow keys) or bare Esc
+        if [[ "$key" == $'\x1b' ]]; then
+            local k2=""
+            IFS= read -rsn2 -t 1 k2 || true
+            if [[ -z "$k2" ]]; then
+                restore_cursor
+                trap - EXIT INT TERM
+                echo ""
+                echo "Cancelled."
+                return 1
+            fi
             key="$k2"
         fi
 
         case "$key" in
-            '[A'|k|K) # Up
-                ((cursor > 0)) && ((cursor--))
+            '[A'|'OA'|k|K) # Up
+                if (( cursor > 0 )); then
+                    cursor=$((cursor - 1))
+                fi
                 ;;
-            '[B'|j|J) # Down
-                ((cursor < ${#sites[@]} - 1)) && ((cursor++))
+            '[B'|'OB'|j|J) # Down
+                if (( cursor < ${#sites[@]} - 1 )); then
+                    cursor=$((cursor + 1))
+                fi
                 ;;
             ' ') # Space - toggle
                 selected[$cursor]=$((1 - ${selected[$cursor]}))
@@ -91,7 +255,8 @@ select_sites() {
                 break
                 ;;
             q|Q)
-                tput cnorm
+                restore_cursor
+                trap - EXIT INT TERM
                 echo ""
                 echo "Cancelled."
                 return 1
@@ -99,109 +264,80 @@ select_sites() {
         esac
     done
 
-    # Show cursor again
-    tput cnorm
+    # Show cursor again and clear traps
+    restore_cursor
+    trap - EXIT INT TERM
 
-    SELECTED_SITES=()
+    local selected_sites=()
     for i in "${!sites[@]}"; do
-        [[ ${selected[$i]} -eq 1 ]] && SELECTED_SITES+=("${sites[$i]}")
+        [[ ${selected[$i]} -eq 1 ]] && selected_sites+=("${sites[$i]}")
     done
 
-    if [[ ${#SELECTED_SITES[@]} -eq 0 ]]; then
+    if [[ ${#selected_sites[@]} -eq 0 ]]; then
         if $is_active; then
             unblock_websites
+            return $?
         else
             echo "No sites selected. Nothing to block."
+            return 0
         fi
-        return 0
     fi
 
     if $is_active; then
-        update_blocked_sites
+        update_blocked_sites "${selected_sites[@]}" || return 1
+        if [ -n "$custom_cutoff" ]; then
+            if ! save_cutoff_time "$custom_cutoff"; then
+                echo "Error: failed to save cutoff time." >&2
+                return 1
+            fi
+            echo "Wifi cutoff updated to $custom_cutoff."
+        fi
     else
-        block_selected_sites
+        start_blocking "${custom_cutoff:-$DEFAULT_CUTOFF}" "${selected_sites[@]}"
     fi
 }
 
-# Block only selected sites (fresh start)
-block_selected_sites() {
-    local cutoff="${1:-$DEFAULT_CUTOFF}"
-
-    echo "$cutoff" > "$CUTOFF_FILE"
-    sudo cp "$HOSTS_FILE" "$BACKUP_FILE"
-
-    echo "$BLOCK_MARKER" | sudo tee -a "$HOSTS_FILE" > /dev/null
-    for site in "${SELECTED_SITES[@]}"; do
-        echo "0.0.0.0 $site" | sudo tee -a "$HOSTS_FILE" > /dev/null
-        echo "0.0.0.0 www.$site" | sudo tee -a "$HOSTS_FILE" > /dev/null
-    done
-
-    apply_changes
-    echo "Blocking ${#SELECTED_SITES[@]} sites. Deep work mode activated! (wifi cuts at $cutoff)"
-}
-
-# Update blocked sites mid-session
-update_blocked_sites() {
-    sudo sed -i '' "/$BLOCK_MARKER/,\$d" "$HOSTS_FILE"
-
-    echo "$BLOCK_MARKER" | sudo tee -a "$HOSTS_FILE" > /dev/null
-    for site in "${SELECTED_SITES[@]}"; do
-        echo "0.0.0.0 $site" | sudo tee -a "$HOSTS_FILE" > /dev/null
-        echo "0.0.0.0 www.$site" | sudo tee -a "$HOSTS_FILE" > /dev/null
-    done
-
-    apply_changes
-    echo "Updated: now blocking ${#SELECTED_SITES[@]} sites."
-}
-
-# Function to block websites
+# Function to block all websites
 block_websites() {
     local cutoff="${1:-$DEFAULT_CUTOFF}"
-
-    # Check if already in Deep work mode
-    if grep -q "$BLOCK_MARKER" "$HOSTS_FILE"; then
-        echo "Deep work mode is already active."
-        return
-    fi
-
-    # Store cutoff time
-    echo "$cutoff" > "$CUTOFF_FILE"
-
-    # Backup the original hosts file
-    sudo cp "$HOSTS_FILE" "$BACKUP_FILE"
-
-    # Add block marker and website entries to hosts file
-    echo "$BLOCK_MARKER" | sudo tee -a "$HOSTS_FILE" > /dev/null
-    for site in "${WEBSITES[@]}"; do
-        echo "0.0.0.0 $site" | sudo tee -a "$HOSTS_FILE" > /dev/null
-        echo "0.0.0.0 www.$site" | sudo tee -a "$HOSTS_FILE" > /dev/null
-    done
-
-    apply_changes
-
-    echo "Websites blocked. Deep work mode activated! (wifi cuts at $cutoff)"
+    start_blocking "$cutoff" "${WEBSITES[@]}"
 }
 
 # Function to unblock websites
 unblock_websites() {
     # Check if in Deep work mode
-    if ! grep -q "$BLOCK_MARKER" "$HOSTS_FILE"; then
+    if ! is_deepwork_active; then
         echo "Deep work mode is not active."
-        return
+        return 0
     fi
-
-    # Remove cutoff file
-    rm -f "$CUTOFF_FILE"
 
     # Restore the original hosts file
     if [ -f "$BACKUP_FILE" ]; then
-        sudo mv "$BACKUP_FILE" "$HOSTS_FILE"
+        if ! sudo mv "$BACKUP_FILE" "$HOSTS_FILE"; then
+            echo "Error: failed to restore $HOSTS_FILE from backup." >&2
+            return 1
+        fi
     else
         # If no backup file exists, remove the blocked entries
-        sudo sed -i '' "/$BLOCK_MARKER/,\$d" "$HOSTS_FILE"
+        if ! sudo sed -i '' "/^${BLOCK_MARKER}\$/,\$d" "$HOSTS_FILE"; then
+            echo "Error: failed to remove blocked entries from $HOSTS_FILE." >&2
+            return 1
+        fi
     fi
 
+    # Remove cutoff state
+    rm -f "$CUTOFF_FILE" "$LEGACY_CUTOFF_FILE"
+
     apply_changes
+
+    # Restore Wi-Fi if deepwork-enforce turned it off
+    if [ -f "$WIFI_CUT_FILE" ]; then
+        local iface
+        iface=$(get_wifi_interface)
+        if [ -n "$iface" ] && networksetup -setairportpower "$iface" on; then
+            rm -f "$WIFI_CUT_FILE"
+        fi
+    fi
 
     echo "Websites unblocked. Deep work mode deactivated."
 }
@@ -210,17 +346,21 @@ unblock_websites() {
 apply_changes() {
     # Flush DNS cache
     sudo dscacheutil -flushcache
-    sudo killall -HUP mDNSResponder
+    sudo killall -HUP mDNSResponder 2>/dev/null || true
 
-    # Restart the network interface to ensure changes take effect
-    sudo ifconfig en0 down && sudo ifconfig en0 up
+    # Restart Wi-Fi interface if currently powered on so active connections reset
+    local iface
+    iface=$(get_wifi_interface)
+    if [ -n "$iface" ] && networksetup -getairportpower "$iface" 2>/dev/null | grep -q ": On$"; then
+        sudo ifconfig "$iface" down && sudo ifconfig "$iface" up
+    fi
 }
 
 # Function to show status
 show_status() {
-    if grep -q "$BLOCK_MARKER" "$HOSTS_FILE"; then
-        local cutoff="$DEFAULT_CUTOFF"
-        [ -f "$CUTOFF_FILE" ] && cutoff=$(cat "$CUTOFF_FILE")
+    if is_deepwork_active; then
+        local cutoff
+        cutoff=$(get_cutoff_time)
         echo "Deep work: ACTIVE"
         echo "Wifi cutoff: $cutoff"
     else
@@ -228,30 +368,57 @@ show_status() {
     fi
 }
 
+usage() {
+    echo "Usage: $0 [stop|status|select [HH:MM]|HH:MM]"
+    echo "  (no args)       Block all websites (wifi cuts at $DEFAULT_CUTOFF)"
+    echo "  HH:MM           Block all with custom cutoff time (e.g. $0 21:00)"
+    echo "  select [HH:MM]  Interactive picker to choose which sites to block"
+    echo "  status          Show current status"
+    echo "  stop            Unblock all and end Deep work mode"
+}
+
 # Main script logic
+if [ "$#" -eq 0 ]; then
+    block_websites
+    exit $?
+fi
+
 case "$1" in
     "stop")
+        if [ "$#" -ne 1 ]; then
+            usage
+            exit 1
+        fi
         unblock_websites
         ;;
     "status")
+        if [ "$#" -ne 1 ]; then
+            usage
+            exit 1
+        fi
         show_status
         ;;
     "select")
-        select_sites
-        ;;
-    "")
-        block_websites
+        if [ "$#" -eq 1 ]; then
+            select_sites ""
+        elif [ "$#" -eq 2 ]; then
+            if normalized=$(validate_and_normalize_time "$2"); then
+                select_sites "$normalized"
+            else
+                echo "Error: invalid time '$2' (expected HH:MM between 00:00 and 23:59)." >&2
+                usage
+                exit 1
+            fi
+        else
+            usage
+            exit 1
+        fi
         ;;
     *)
-        if [[ "$1" =~ ^[0-9]{1,2}:[0-9]{2}$ ]]; then
-            block_websites "$1"
+        if [ "$#" -eq 1 ] && normalized=$(validate_and_normalize_time "$1"); then
+            block_websites "$normalized"
         else
-            echo "Usage: $0 [stop|status|select|HH:MM]"
-            echo "  (no args)  Block all websites (wifi cuts at $DEFAULT_CUTOFF)"
-            echo "  HH:MM      Block all with custom cutoff time (e.g. $0 21:00)"
-            echo "  select     Interactive picker to choose which sites to block"
-            echo "  status     Show current status"
-            echo "  stop       Unblock all and end Deep work mode"
+            usage
             exit 1
         fi
         ;;

@@ -1,6 +1,6 @@
 #!/bin/bash
 
-set -e
+set -euo pipefail
 
 REPO="https://raw.githubusercontent.com/elitan/deepwork/main"
 BIN_DIR="$HOME/bin"
@@ -9,9 +9,15 @@ PLIST="com.deepwork.enforce.plist"
 
 mkdir -p "$BIN_DIR" "$LAUNCH_AGENTS"
 
-curl -sSL "$REPO/deepwork" -o "$BIN_DIR/deepwork"
-curl -sSL "$REPO/deepwork-enforce" -o "$BIN_DIR/deepwork-enforce"
-chmod +x "$BIN_DIR/deepwork" "$BIN_DIR/deepwork-enforce"
+TMP_DIR=$(mktemp -d)
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+curl -fsSL "$REPO/deepwork" -o "$TMP_DIR/deepwork"
+curl -fsSL "$REPO/deepwork-enforce" -o "$TMP_DIR/deepwork-enforce"
+chmod +x "$TMP_DIR/deepwork" "$TMP_DIR/deepwork-enforce"
+
+mv "$TMP_DIR/deepwork" "$BIN_DIR/deepwork"
+mv "$TMP_DIR/deepwork-enforce" "$BIN_DIR/deepwork-enforce"
 ln -sf "$BIN_DIR/deepwork" "$BIN_DIR/dw"
 
 launchctl unload "$LAUNCH_AGENTS/$PLIST" 2>/dev/null || true
@@ -43,3 +49,7 @@ EOF
 launchctl load "$LAUNCH_AGENTS/$PLIST"
 
 echo "Installed! Run: dw status"
+case ":${PATH:-}:" in
+    *":$BIN_DIR:"*) ;;
+    *) echo "Note: $BIN_DIR is not in your PATH. Add 'export PATH=\"\$HOME/bin:\$PATH\"' to your shell profile." ;;
+esac
